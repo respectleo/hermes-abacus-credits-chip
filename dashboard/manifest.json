@@ -1,6 +1,6 @@
 {
   "name": "abacus-credits-chip",
   "display_name": "Abacus Credits",
-  "version": "1.5.9",
+  "version": "1.0.0",
   "api": "plugin_api.py"
 }

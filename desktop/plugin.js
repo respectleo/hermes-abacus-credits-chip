@@ -8,15 +8,16 @@
  *   1. BALANCE (this package's `GET /api/plugins/abacus-credits-chip/balance` → `computePointsLeft`
  *      through the user's Abacus provider plugin) — the remaining credits.
  *   2. METRICS (this package's `GET /api/plugins/abacus-credits-chip/metrics` →
- *      `{calls, credits, chat}`) — `N вызовов · X · в чате Y` for the last finished
- *      user request. The numbers are the provider's own `credits_used`, summed per user request
- *      (one request = everything from the user's message to the reply), and the session's sum.
+ *      `{calls, credits, chat}`) — `N вызовов · за шаг X · в чате Y`: the user's CURRENT step
+ *      (calls + summed `credits_used` since the step started) and the chat's running sum.
+ *      The Python half emits `plugin.abacus-credits-chip.metrics` on every model call, so the
+ *      chip follows the agent live; the step is zeroed when the next user request starts.
  *
- * REFRESH POLICY — only when the agent finished answering a user request and waits for input:
+ * REFRESH POLICY — live during a step (the plugin event), and the balance re-read once after
+ * the request ends (10 s later, when Abacus has booked the charge):
+ *   - `plugin.abacus-credits-chip.metrics` — per model call (metrics chip only);
  *   - `session.info` with `running: false` (the turn-end report) in ANY session;
  *   - `host.state.busyBySession` flipping to idle — a chat finished its step.
- * Nothing is re-read on a per-model-call event (`session.usage`, `focusedUsage`): those tick
- * inside one user request and would show half a request.
  * Safety nets: every 5 minutes, on window focus, and click (manual refresh).
  *
  * RENDERING — the portal shell paints every status-bar chip through one rule
@@ -241,6 +242,23 @@ function AbacusStatusBar({ ctx }) {
 
   React.useEffect(() => () => timers.current.forEach(clearTimeout), [])
 
+  // Trigger 0: the plugin's own live metrics event — one per model call, emitted by the
+  // Python half (`ctx.emit_to_session`). The metrics chip follows the agent while it works;
+  // the balance chip still waits for the settled re-read after the request ends.
+  React.useEffect(() => {
+    const onMetrics = event => {
+      const payload = event?.payload
+      if (payload && typeof payload.calls === 'number') {
+        client.setQueryData(
+          [...METRICS_KEY, focusedSessionId ?? ''],
+          { ok: true, calls: payload.calls, credits: payload.credits, chat: payload.chat }
+        )
+      }
+      client.invalidateQueries({ queryKey: METRICS_KEY })
+    }
+    return host.onEvent('plugin.abacus-credits-chip.metrics', onMetrics)
+  }, [client, focusedSessionId])
+
   // Trigger 1: the gateway stream — a turn ending in ANY session (`running: false`).
   React.useEffect(() => {
     const onInfo = event => {
@@ -281,7 +299,7 @@ function AbacusStatusBar({ ctx }) {
 export default {
   id: 'abacus-credits-chip',
   name: 'Abacus Credits',
-  version: '1.5.9',
+  version: '1.6.0',
   register(ctx) {
     ctx.register({
       id: 'abacus-credits-chip:statusbar',

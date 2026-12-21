@@ -1,4 +1,4 @@
-"""abacus-credits-chip — Abacus.AI credit balance and per-request metrics for the Desktop status bar.
+"""abacus-credits-chip — Abacus.AI credit balance and per-step metrics for the Desktop status bar.
 
 The desktop half (`desktop-plugins/abacus-credits-chip/plugin.js`) renders two chips. Both read
 this package's dashboard router (`dashboard/plugin_api.py`):
@@ -6,14 +6,20 @@ this package's dashboard router (`dashboard/plugin_api.py`):
 * ``GET /api/plugins/abacus-credits-chip/balance`` — the live credit balance through the user's
   own provider plugin `plugins/model-providers/abacus/__init__.py` (`credit_balance()` →
   `computePointsLeft`). This plugin never talks to Abacus and never holds a key of its own.
-* ``GET /api/plugins/abacus-credits-chip/metrics?session_id=…`` — the last finished user
-  request's model-call count and summed ``credits_used``, plus the chat's running sum.
+* ``GET /api/plugins/abacus-credits-chip/metrics?session_id=…`` — the user's current step (model
+  calls + summed ``credits_used``) and the chat's running sum.
 
-The metrics hooks live here too: ``post_api_request`` counts each model call and adds the
-provider's ``credits_used``; ``post_llm_call`` (a user request finished) freezes those numbers
-into ``plugin-data/abacus-credits-chip/metrics.json`` and adds them to the chat total. Both the
-hook and the dashboard route run in the same Hermes process and share one file format; the file
-is read and written here so the two halves never import each other.
+The metrics are LIVE and written on every model call, so they survive restarts and chat switches:
+
+* ``pre_llm_call`` (a user request starts) — zero ``calls``/``credits`` for the session; the chat
+  total is kept.
+* ``post_api_request`` (each model call) — ``calls`` +1, ``credits`` + ``credits_used``, and the
+  same charge is added to the chat total. The file is rewritten and a session event is emitted so
+  the Desktop chip updates immediately.
+* ``post_llm_call`` (the user request ends) — nothing to freeze: the numbers are already on disk.
+
+``plugin-data/abacus-credits-chip/metrics.json`` is ``{session_id: {calls, credits, chat}}``; both
+the hooks and the dashboard route run in the same Hermes process and share one file format.
 """
 
 from __future__ import annotations
@@ -26,11 +32,10 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# session_id -> {"calls": int, "credits": float} for the user request in progress.
-_INFLIGHT: dict[str, dict[str, Any]] = {}
 _LOCK = threading.Lock()
-_MAX_SESSIONS = 128
 METRICS_FILE = Path("plugin-data") / "abacus-credits-chip" / "metrics.json"
+_EVENT_NAME = "metrics"
+_CTX: Any = None  # the PluginContext, for ctx.emit_to_session from hooks
 
 
 def metrics_path() -> Path:
@@ -73,41 +78,81 @@ def _credits_from_usage(usage: Any) -> float | None:
     return None
 
 
+def _entry(data: dict[str, Any], session_id: str) -> dict[str, Any]:
+    """The session's metrics record, created on first use (chat total preserved)."""
+    entry = data.get(session_id)
+    if not isinstance(entry, dict):
+        entry = {}
+        data[session_id] = entry
+    return entry
+
+
+def _emit(session_id: str, payload: dict[str, Any]) -> None:
+    """Push the new numbers to the session's Desktop viewers (no-op without a viewer)."""
+    if _CTX is None:
+        return
+    try:
+        _CTX.emit_to_session(session_id, _EVENT_NAME, payload)
+    except Exception:  # health: allow BLE001 -- a missing gateway/viewer is not an error
+        logger.debug("abacus-credits-chip: event emit failed", exc_info=True)
+
+
+def _on_pre_llm_call(**kw: Any) -> None:
+    """A user request starts: zero this step's counters, keep the chat total."""
+    try:
+        session_id = str(kw.get("session_id") or "")
+        if not session_id:
+            return
+        with _LOCK:
+            data = read_metrics()
+            entry = _entry(data, session_id)
+            entry["calls"] = 0
+            entry["credits"] = 0.0
+            entry["chat"] = round(float(entry.get("chat") or 0.0), 6)
+            write_metrics(data)
+            payload = {"calls": 0, "credits": 0.0, "chat": entry["chat"]}
+        _emit(session_id, payload)
+    except Exception:  # health: allow BLE001 -- an observer hook must never break a turn
+        logger.debug("abacus-credits-chip: pre_llm_call failed", exc_info=True)
+
+
 def _on_post_api_request(**kw: Any) -> None:
-    """Count one model call of the user request in progress."""
+    """One model call: count it and add its ``credits_used`` to the step and the chat total."""
     try:
         session_id = str(kw.get("session_id") or "")
         if not session_id:
             return
         credits = _credits_from_usage(kw.get("usage"))
         with _LOCK:
-            if len(_INFLIGHT) >= _MAX_SESSIONS and session_id not in _INFLIGHT:
-                _INFLIGHT.pop(next(iter(_INFLIGHT)), None)
-            acc = _INFLIGHT.setdefault(session_id, {"calls": 0, "credits": 0.0})
-            acc["calls"] += 1
-            if credits is not None:
-                acc["credits"] += credits
+            data = read_metrics()
+            entry = _entry(data, session_id)
+            calls = int(entry.get("calls") or 0) + 1
+            step_credits = float(entry.get("credits") or 0.0) + (credits or 0.0)
+            chat = float(entry.get("chat") or 0.0) + (credits or 0.0)
+            entry["calls"] = calls
+            entry["credits"] = round(step_credits, 6)
+            entry["chat"] = round(chat, 6)
+            write_metrics(data)
+            payload = {"calls": calls, "credits": entry["credits"], "chat": entry["chat"]}
+        _emit(session_id, payload)
     except Exception:  # health: allow BLE001 -- an observer hook must never break a turn
         logger.debug("abacus-credits-chip: post_api_request failed", exc_info=True)
 
 
 def _on_post_llm_call(**kw: Any) -> None:
-    """The user request is finished: freeze its totals into the session and the chat sum."""
+    """The user request is finished: the numbers are already on disk; nothing to freeze."""
     try:
         session_id = str(kw.get("session_id") or "")
         if not session_id:
             return
-        with _LOCK:
-            acc = _INFLIGHT.pop(session_id, None)
-        if acc is None:
-            return  # a request that made no model call (or a restart) has nothing to book
         data = read_metrics()
-        entry = data.get(session_id) if isinstance(data.get(session_id), dict) else {}
-        entry["calls"] = int(acc.get("calls") or 0)
-        entry["credits"] = round(float(acc.get("credits") or 0.0), 6)
-        entry["chat"] = round(float(entry.get("chat") or 0.0) + entry["credits"], 6)
-        data[session_id] = entry
-        write_metrics(data)
+        entry = data.get(session_id)
+        if isinstance(entry, dict):
+            _emit(session_id, {
+                "calls": int(entry.get("calls") or 0),
+                "credits": float(entry.get("credits") or 0.0),
+                "chat": float(entry.get("chat") or 0.0),
+            })
     except Exception:  # health: allow BLE001 -- an observer hook must never break a turn
         logger.debug("abacus-credits-chip: post_llm_call failed", exc_info=True)
 
@@ -156,7 +201,10 @@ def _install_usage_bridge() -> None:
 
 
 def register(ctx) -> None:
-    """Hooks for the metrics; the desktop half reads the dashboard router."""
+    """Hooks for the live metrics; the desktop half reads the dashboard router."""
+    global _CTX
+    _CTX = ctx
     _install_usage_bridge()
+    ctx.register_hook("pre_llm_call", _on_pre_llm_call)
     ctx.register_hook("post_api_request", _on_post_api_request)
     ctx.register_hook("post_llm_call", _on_post_llm_call)

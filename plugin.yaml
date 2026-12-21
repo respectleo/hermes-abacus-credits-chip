@@ -1,10 +1,11 @@
 name: abacus-credits-chip
-version: 1.5.9
+version: 1.6.0
 manifest_version: 2
-description: "Abacus.AI (RouteLLM) credit balance and per-request metrics in the Hermes Desktop status bar"
+description: "Abacus.AI (RouteLLM) credit balance and live per-step metrics in the Hermes Desktop status bar"
 license: MIT
 provides_tools: []
 provides_hooks:
+  - pre_llm_call
   - post_api_request
   - post_llm_call
 provides_middleware: []
