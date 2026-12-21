@@ -122,7 +122,7 @@ function metricsTooltip(data) {
   const calls = Number(data.calls) || 0
   const credits = fmtCredits(Number(data.credits)) ?? '0'
   const chat = fmtCredits(Number(data.chat)) ?? '0'
-  return `Последний запрос: ${calls} вызовов модели, за шаг ${credits} кредитов · В этом чате: ${chat} кредитов`
+  return `За шаг: ${calls} вызовов модели, ${credits} кредитов · Всего в чате потрачено: ${chat} кредитов`
 }
 
 /** A stack of coins, drawn inline so it never depends on an icon name the SDK may not export. */
@@ -190,7 +190,7 @@ function BalanceChip({ ctx, onRefresh }) {
   const failed = Boolean(data && !data.ok)
   return jsx(ChipButton, {
     icon: jsx(CoinIcon, { key: 'i' }),
-    text: left === null ? (failed ? '?' : '…') : pct !== null ? `${left} · ${pct}%` : left,
+    text: left === null ? (failed ? '?' : '…') : pct !== null ? `${left} (${pct}%)` : left,
     tip: balanceTooltip(data),
     fetching: query.isFetching,
     onRefresh
@@ -299,7 +299,7 @@ function AbacusStatusBar({ ctx }) {
 export default {
   id: 'abacus-credits-chip',
   name: 'Abacus Credits',
-  version: '1.6.0',
+  version: '1.6.1',
   register(ctx) {
     ctx.register({
       id: 'abacus-credits-chip:statusbar',
