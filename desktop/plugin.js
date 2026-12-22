@@ -122,7 +122,9 @@ function metricsTooltip(data) {
   const calls = Number(data.calls) || 0
   const credits = fmtCredits(Number(data.credits)) ?? '0'
   const chat = fmtCredits(Number(data.chat)) ?? '0'
-  return `За шаг: ${calls} вызовов модели, ${credits} кредитов · Всего в чате потрачено: ${chat} кредитов`
+  const total = data.total !== undefined && data.total !== null ? fmtCredits(Number(data.total)) ?? '0' : null
+  return `За шаг: ${calls} вызовов модели, ${credits} кредитов · Всего в чате потрачено: ${chat} кредитов` +
+    (total !== null ? ` · Всего за месяц: ${total} кредитов` : '')
 }
 
 /** A stack of coins, drawn inline so it never depends on an icon name the SDK may not export. */
@@ -212,7 +214,10 @@ function MetricsChip({ ctx, sessionId, onRefresh }) {
   const calls = ok ? Number(data.calls) || 0 : null
   const credits = ok ? fmtCredits(Number(data.credits)) : null
   const chat = ok ? fmtCredits(Number(data.chat)) : null
-  const text = ok ? `${calls} вызовов · за шаг ${credits} · в чате ${chat}` : '…'
+  const total = ok && data.total !== undefined && data.total !== null ? fmtCredits(Number(data.total)) : null
+  const text = ok
+    ? `${calls} вызовов · за шаг ${credits} · в чате ${chat}` + (total !== null ? ` · всего ${total}` : '')
+    : '…'
   return jsx(ChipButton, {
     icon: jsx(PulseIcon, { key: 'i' }),
     text,
@@ -251,7 +256,7 @@ function AbacusStatusBar({ ctx }) {
       if (payload && typeof payload.calls === 'number') {
         client.setQueryData(
           [...METRICS_KEY, focusedSessionId ?? ''],
-          { ok: true, calls: payload.calls, credits: payload.credits, chat: payload.chat }
+          { ok: true, calls: payload.calls, credits: payload.credits, chat: payload.chat, total: payload.total }
         )
       }
       client.invalidateQueries({ queryKey: METRICS_KEY })
@@ -299,7 +304,7 @@ function AbacusStatusBar({ ctx }) {
 export default {
   id: 'abacus-credits-chip',
   name: 'Abacus Credits',
-  version: '1.6.1',
+  version: '1.7.0',
   register(ctx) {
     ctx.register({
       id: 'abacus-credits-chip:statusbar',

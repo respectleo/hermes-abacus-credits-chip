@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import APIRouter
@@ -24,6 +25,7 @@ from fastapi import APIRouter
 router = APIRouter()
 
 _METRICS_FILE = Path("plugin-data") / "abacus-credits-chip" / "metrics.json"
+_TOTAL_FILE = Path("plugin-data") / "abacus-credits-chip" / "total.json"
 
 
 def _abacus_helper():
@@ -101,12 +103,47 @@ def _read_metrics() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _read_total() -> float:
+    """The all-chats credit total, rolling over to 0 on the 23rd at 15:20 (local time)."""
+    path = _metrics_path().parent / "total.json"
+    now = datetime.now()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    value = data.get("total")
+    total = float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+    try:
+        since = datetime.fromisoformat(str(data.get("since") or "")) if data.get("since") else None
+    except ValueError:
+        since = None
+    if since is not None and now >= _next_reset(since):
+        total = 0.0
+        try:
+            path.write_text(json.dumps({"total": 0.0, "since": now.isoformat(timespec="seconds")}),
+                            encoding="utf-8")
+        except OSError:  # health: allow BLE001 -- the next hook write will roll it over
+            pass
+    return round(total, 6)
+
+
+def _next_reset(after: datetime) -> datetime:
+    reset = after.replace(day=23, hour=15, minute=20, second=0, microsecond=0)
+    if reset <= after:
+        year = after.year + (1 if after.month == 12 else 0)
+        month = 1 if after.month == 12 else after.month + 1
+        reset = reset.replace(year=year, month=month)
+    return reset
+
+
 @router.get("/metrics")
 def metrics(session_id: str = "") -> dict:
-    """``{ok, calls, credits, chat}`` — last user request's metrics and the chat total."""
+    """``{ok, calls, credits, chat, total}`` — the step, the chat total and the all-chats total."""
     data = _read_metrics()
     if not data:
-        return {"ok": True, "calls": 0, "credits": 0.0, "chat": 0.0}
+        return {"ok": True, "calls": 0, "credits": 0.0, "chat": 0.0, "total": _read_total()}
     entry = data.get(session_id) if session_id else None
     if not isinstance(entry, dict):
         entry = next(reversed(data.values())) if not session_id else {}
@@ -117,4 +154,5 @@ def metrics(session_id: str = "") -> dict:
         "calls": int(entry.get("calls") or 0),
         "credits": float(entry.get("credits") or 0.0),
         "chat": float(entry.get("chat") or 0.0),
+        "total": _read_total(),
     }

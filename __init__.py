@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 _LOCK = threading.Lock()
 METRICS_FILE = Path("plugin-data") / "abacus-credits-chip" / "metrics.json"
+_TOTAL_FILE = Path("plugin-data") / "abacus-credits-chip" / "total.json"
 _EVENT_NAME = "metrics"
 _CTX: Any = None  # the PluginContext, for ctx.emit_to_session from hooks
 
@@ -43,6 +45,68 @@ def metrics_path() -> Path:
     from hermes_constants import get_hermes_home
 
     return Path(get_hermes_home()) / METRICS_FILE
+
+
+def total_path() -> Path:
+    """The all-chats credit total (profile-scoped); resets on the 23rd at 15:20."""
+    from hermes_constants import get_hermes_home
+
+    return Path(get_hermes_home()) / _TOTAL_FILE
+
+
+def _next_reset(after: datetime) -> datetime:
+    """The next 23rd-of-the-month 15:20 strictly after ``after`` (local time)."""
+    reset = after.replace(day=23, hour=15, minute=20, second=0, microsecond=0)
+    if reset <= after:
+        year = after.year + (1 if after.month == 12 else 0)
+        month = 1 if after.month == 12 else after.month + 1
+        reset = reset.replace(year=year, month=month)
+    return reset
+
+
+def read_total() -> dict[str, Any]:
+    """``{total: float, since: iso}``; resets to 0 once the monthly window has rolled over."""
+    now = datetime.now()
+    try:
+        data = json.loads(total_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    total = data.get("total")
+    total = float(total) if isinstance(total, (int, float)) and not isinstance(total, bool) else 0.0
+    since_raw = data.get("since")
+    try:
+        since = datetime.fromisoformat(str(since_raw)) if since_raw else None
+    except ValueError:
+        since = None
+    if since is None:
+        since = now
+    if now >= _next_reset(since):
+        total = 0.0
+        since = now
+        _write_total({"total": total, "since": since.isoformat(timespec="seconds")})
+    return {"total": round(total, 6), "since": since.isoformat(timespec="seconds")}
+
+
+def _write_total(data: dict[str, Any]) -> None:
+    path = total_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:  # health: allow BLE001 -- a failed write must never break a turn
+        logger.debug("abacus-credits-chip: total write failed", exc_info=True)
+
+
+def add_total(credits: float) -> float:
+    """Add one call's charge to the all-chats total (and roll it over when due)."""
+    with _LOCK:
+        state = read_total()
+        total = round(float(state["total"]) + float(credits), 6)
+        _write_total({"total": total, "since": state["since"]})
+        return total
 
 
 def read_metrics() -> dict[str, Any]:
@@ -97,6 +161,14 @@ def _emit(session_id: str, payload: dict[str, Any]) -> None:
         logger.debug("abacus-credits-chip: event emit failed", exc_info=True)
 
 
+def _bump_total(credits: float) -> float:
+    """Add a call's charge to the all-chats total; caller holds ``_LOCK``."""
+    state = read_total()
+    total = round(float(state["total"]) + float(credits), 6)
+    _write_total({"total": total, "since": state["since"]})
+    return total
+
+
 def _on_pre_llm_call(**kw: Any) -> None:
     """A user request starts: zero this step's counters, keep the chat total."""
     try:
@@ -110,7 +182,8 @@ def _on_pre_llm_call(**kw: Any) -> None:
             entry["credits"] = 0.0
             entry["chat"] = round(float(entry.get("chat") or 0.0), 6)
             write_metrics(data)
-            payload = {"calls": 0, "credits": 0.0, "chat": entry["chat"]}
+            total = read_total()["total"]
+            payload = {"calls": 0, "credits": 0.0, "chat": entry["chat"], "total": total}
         _emit(session_id, payload)
     except Exception:  # health: allow BLE001 -- an observer hook must never break a turn
         logger.debug("abacus-credits-chip: pre_llm_call failed", exc_info=True)
@@ -133,7 +206,8 @@ def _on_post_api_request(**kw: Any) -> None:
             entry["credits"] = round(step_credits, 6)
             entry["chat"] = round(chat, 6)
             write_metrics(data)
-            payload = {"calls": calls, "credits": entry["credits"], "chat": entry["chat"]}
+            payload = {"calls": calls, "credits": entry["credits"], "chat": entry["chat"],
+                       "total": _bump_total(credits or 0.0)}
         _emit(session_id, payload)
     except Exception:  # health: allow BLE001 -- an observer hook must never break a turn
         logger.debug("abacus-credits-chip: post_api_request failed", exc_info=True)
@@ -152,6 +226,7 @@ def _on_post_llm_call(**kw: Any) -> None:
                 "calls": int(entry.get("calls") or 0),
                 "credits": float(entry.get("credits") or 0.0),
                 "chat": float(entry.get("chat") or 0.0),
+                "total": read_total()["total"],
             })
     except Exception:  # health: allow BLE001 -- an observer hook must never break a turn
         logger.debug("abacus-credits-chip: post_llm_call failed", exc_info=True)
