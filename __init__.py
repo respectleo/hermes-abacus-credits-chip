@@ -189,11 +189,25 @@ def _on_pre_llm_call(**kw: Any) -> None:
         logger.debug("abacus-credits-chip: pre_llm_call failed", exc_info=True)
 
 
+def _is_abacus_call(kw: dict[str, Any]) -> bool:
+    """True when the call went to an Abacus host (the only place ``credits_used`` exists).
+
+    ``post_api_request`` carries ``base_url`` (the route the call used). A model on another
+    provider (OpenAI direct, a relay, a local server) must not be counted: it neither bills
+    Abacus credits nor belongs to the step's call count.
+    """
+    base_url = str(kw.get("base_url") or "")
+    if not base_url:
+        return True  # an older payload without a route: keep counting (credits stay 0)
+    host = base_url.lower()
+    return "abacus.ai" in host
+
+
 def _on_post_api_request(**kw: Any) -> None:
     """One model call: count it and add its ``credits_used`` to the step and the chat total."""
     try:
         session_id = str(kw.get("session_id") or "")
-        if not session_id:
+        if not session_id or not _is_abacus_call(kw):
             return
         credits = _credits_from_usage(kw.get("usage"))
         with _LOCK:

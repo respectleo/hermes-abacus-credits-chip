@@ -304,7 +304,7 @@ function AbacusStatusBar({ ctx }) {
 export default {
   id: 'abacus-credits-chip',
   name: 'Abacus Credits',
-  version: '1.7.0',
+  version: '1.7.1',
   register(ctx) {
     ctx.register({
       id: 'abacus-credits-chip:statusbar',
